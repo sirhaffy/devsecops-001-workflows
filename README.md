@@ -1,6 +1,8 @@
 ![Atea](https://img.shields.io/badge/Atea-flat?style=for-the-badge&logoColor=white&color=%23008A00)
 ![DevSecOps](https://img.shields.io/badge/DevSecOps-flat?style=for-the-badge&logoColor=white&color=%23EE0000)
 ![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-flat?style=for-the-badge&logoColor=white&color=%232088FF)
+![Status](https://img.shields.io/badge/Status-Not%20Ready-red?style=for-the-badge)
+<!-- ![Status](https://img.shields.io/badge/Status-Ready-brightgreen?style=for-the-badge) -->
 
 # Security Pipeline - Reusable Workflows
 
