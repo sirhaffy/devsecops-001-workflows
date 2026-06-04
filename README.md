@@ -134,15 +134,23 @@ The customer receives a copy in their own org at onboarding.
 
 ## Versioning
 
-Pin to a release tag for stability:
+Pin to a commit SHA for maximum security (recommended), or a release tag for convenience:
 
 ```yaml
+# SHA pin (immutable, recommended for production)
+uses: <your-org>/devsecops-workflows/.github/workflows/security-gate-sast.yml@9dbde2b...
+
+# Tag pin (convenient, but tags can be moved)
 uses: <your-org>/devsecops-workflows/.github/workflows/security-gate-sast.yml@v1
 ```
 
-Tags:
-- `@main` - latest (development, used by Atea internally)
-- `@v1` - stable release (recommended for customers)
+SHA pinning prevents supply chain attacks where a tag is moved to point at malicious code.
+Use `git log --oneline` in the workflows repo to find the current SHA for a release.
+
+Reference options:
+- `@<full-sha>` - immutable commit reference (most secure)
+- `@v1` - release tag (convenient, verify trust in repo maintainers)
+- `@main` - latest (development only, never in production)
 
 ## Security Model
 
