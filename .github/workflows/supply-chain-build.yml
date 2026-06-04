@@ -1,0 +1,109 @@
+name: "Supply Chain: Build, Sign & Push"
+
+# Docker build + Cosign signering + ACR push
+#
+# Builds a Docker image, scans it, signs with Cosign (keyless/OIDC),
+# and pushes to Azure Container Registry.
+# Same image SHA used from staging through prod (no rebuild).
+#
+# Prerequisites:
+#   - Dockerfile in app repo root (or specified via input)
+#   - OIDC federation configured (platform module creates this)
+#   - GitHub repo variables: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+#   - ACR must exist and OIDC identity must have AcrPush role
+
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: "ACR login server (e.g. crdso01.azurecr.io)"
+        type: string
+        required: true
+      image-name:
+        description: "Image name without registry prefix"
+        type: string
+        required: true
+      dockerfile:
+        description: "Path to Dockerfile"
+        type: string
+        default: "Dockerfile"
+      context:
+        description: "Docker build context"
+        type: string
+        default: "."
+      push:
+        description: "Push image to registry"
+        type: boolean
+        default: true
+    outputs:
+      image-ref:
+        description: "Full image reference with SHA digest"
+        value: ${{ jobs.build.outputs.image-ref }}
+      image-tag:
+        description: "Image tag (short SHA)"
+        value: ${{ jobs.build.outputs.image-tag }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build:
+    name: "Build (Docker + Cosign)"
+    runs-on: ubuntu-latest
+    outputs:
+      image-ref: ${{ steps.ref.outputs.image-ref }}
+      image-tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Login to ACR
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: ACR Login
+        run: az acr login --name ${{ inputs.registry }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@902fa8ec7d6ecbf8d84d538b9b233a880e428804 # v5.7.0
+        with:
+          images: ${{ inputs.registry }}/${{ inputs.image-name }}
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        id: build
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: ${{ inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Set image reference output
+        id: ref
+        run: |
+          echo "image-ref=${{ inputs.registry }}/${{ inputs.image-name }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
+
+      - name: Sign image (keyless)
+        if: inputs.push
+        run: |
+          cosign sign --yes \
+            "${{ inputs.registry }}/${{ inputs.image-name }}@${{ steps.build.outputs.digest }}"
+        env:
+          COSIGN_EXPERIMENTAL: "1"

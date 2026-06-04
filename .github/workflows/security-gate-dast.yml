@@ -1,0 +1,129 @@
+name: "Security Gate: DAST"
+
+# OWASP ZAP (baseline/full), webhook-post
+#
+# Dynamic Application Security Testing against a running target.
+# Runs OWASP ZAP baseline or full scan against staging URL.
+# Results posted as SARIF and optionally to a webhook.
+#
+# Prerequisites:
+#   - scan-dashboard Go app must expose POST /api/v1/scans accepting JSON
+#   - Target URL must be reachable from GitHub Actions runner
+#   - GitHub repo variable: SCAN_DASHBOARD_URL
+#   - GitHub repo secret: SCAN_DASHBOARD_API_KEY
+
+on:
+  workflow_call:
+    inputs:
+      target-url:
+        description: "URL to scan (e.g. https://staging.example.com)"
+        type: string
+        required: true
+      scan-type:
+        description: "ZAP scan type: baseline or full"
+        type: string
+        default: "baseline"
+      rules-file:
+        description: "Path to ZAP rules config file (optional)"
+        type: string
+        default: ""
+      webhook-url:
+        description: "URL to POST results to (e.g. scan-dashboard API)"
+        type: string
+        default: ""
+    secrets:
+      webhook-api-key:
+        description: "API key for webhook endpoint"
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  zap-scan:
+    name: "DAST (ZAP ${{ inputs.scan-type }})"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: ZAP Baseline Scan
+        if: inputs.scan-type == 'baseline'
+        uses: zaproxy/action-baseline@2b5fc7f98d837319798ab7f128ea50b7d40563b6 # v0.14.0
+        with:
+          target: ${{ inputs.target-url }}
+          rules_file_name: ${{ inputs.rules-file }}
+          cmd_options: "-a -j"
+          allow_issue_writing: true
+
+      - name: ZAP Full Scan
+        if: inputs.scan-type == 'full'
+        uses: zaproxy/action-full-scan@b09f66e028674e87ce23acc493c675684e4f5a44 # v0.14.0
+        with:
+          target: ${{ inputs.target-url }}
+          rules_file_name: ${{ inputs.rules-file }}
+          cmd_options: "-a -j"
+          allow_issue_writing: true
+
+      - name: ZAP Summary
+        if: always()
+        run: |
+          if [ ! -f "report_json.json" ]; then
+            echo "::warning::No ZAP report found"
+            exit 0
+          fi
+          HIGH=$(jq '[.site[].alerts[] | select(.riskcode == "3")] | length' report_json.json 2>/dev/null || echo "0")
+          MEDIUM=$(jq '[.site[].alerts[] | select(.riskcode == "2")] | length' report_json.json 2>/dev/null || echo "0")
+          LOW=$(jq '[.site[].alerts[] | select(.riskcode == "1")] | length' report_json.json 2>/dev/null || echo "0")
+          TOTAL=$((HIGH + MEDIUM + LOW))
+
+          echo "### ZAP DAST Results (${{ inputs.scan-type }} scan)" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Target:** \`${{ inputs.target-url }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity | Count |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|----------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| High/Critical | $HIGH |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Medium | $MEDIUM |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Low | $LOW |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Total** | **$TOTAL** |" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "<details><summary>Alert details ($TOTAL)</summary>" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Risk | Alert | URL | CWE |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|------|-------|-----|-----|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.site[].alerts[] | "| \(.riskdesc | split(" ")[0]) | \(.alert) | \(.instances[0].uri // "-" | .[0:50]) | [CWE-\(.cweid)](https://cwe.mitre.org/data/definitions/\(.cweid).html) |"' \
+              report_json.json >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "</details>" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Annotations for high-risk alerts
+          jq -r '.site[].alerts[] | select(.riskcode == "3") | "::error::ZAP [\(.alert)] at \(.instances[0].uri // "unknown URL") (CWE-\(.cweid))"' \
+            report_json.json 2>/dev/null || true
+
+      - name: Post results to webhook
+        if: inputs.webhook-url != '' && always()
+        run: |
+          if [ -f "report_json.json" ]; then
+            for severity in critical high medium low; do
+              ZAP_RISK=$(echo $severity | sed 's/critical/3/;s/high/3/;s/medium/2/;s/low/1/')
+              COUNT=$(jq --argjson risk "$ZAP_RISK" \
+                '[.site[].alerts[] | select(.riskcode == ($risk | tostring))] | length' \
+                report_json.json 2>/dev/null || echo "0")
+              if [ "$COUNT" -gt 0 ]; then
+                jq -n \
+                  --arg id "${{ github.run_id }}-zap-${severity}" \
+                  --arg tool "zap" \
+                  --arg repo "${{ github.repository }}" \
+                  --arg severity "$severity" \
+                  --argjson findings "$COUNT" \
+                  '{id: $id, tool: $tool, repo: $repo, severity: $severity, findings: $findings}' \
+                | curl -s --fail-with-body -X POST "${{ inputs.webhook-url }}" \
+                    -H "Content-Type: application/json" \
+                    -H "X-API-Key: ${{ secrets.webhook-api-key }}" \
+                    -d @-
+              fi
+            done
+          fi

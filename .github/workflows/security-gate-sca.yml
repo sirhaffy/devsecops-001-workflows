@@ -1,0 +1,214 @@
+name: "Security Gate: Supply Chain Scan"
+
+# Trivy CVE-scan + SBOM (CycloneDX)
+#
+# Scans a container image for CVEs using Trivy.
+# Generates SBOM in CycloneDX format.
+# Blocks on critical vulnerabilities.
+#
+# Prerequisites:
+#   - scan-dashboard Go app must expose POST /api/v1/scans accepting SARIF JSON
+#   - Image must be accessible (ACR login done in build step prior to this)
+#   - GitHub repo variable: SCAN_DASHBOARD_URL
+#   - GitHub repo secret: SCAN_DASHBOARD_API_KEY
+
+on:
+  workflow_call:
+    inputs:
+      image-ref:
+        description: "Full image reference to scan (e.g. myregistry.azurecr.io/app:sha-abc123)"
+        type: string
+        required: true
+      severity-threshold:
+        description: "Fail on these severities (comma-separated)"
+        type: string
+        default: "CRITICAL,HIGH"
+      upload-sbom:
+        description: "Upload SBOM as artifact"
+        type: boolean
+        default: true
+      webhook-url:
+        description: "scan-dashboard API URL to POST results"
+        type: string
+        default: ""
+    secrets:
+      webhook-api-key:
+        description: "API key for scan-dashboard"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+  # security-events: write  # Uncomment when SARIF upload is enabled (requires GHAS)
+
+jobs:
+  trivy:
+    name: "SCA (Trivy)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login to ACR
+        run: az acr login --name "${IMAGE_REF%%/*}"
+        env:
+          IMAGE_REF: ${{ inputs.image-ref }}
+
+      - name: Install Trivy
+        run: |
+          TRIVY_VERSION="0.70.0"
+          TRIVY_CHECKSUM="8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9"
+          curl -sfL -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_CHECKSUM}  trivy.tar.gz" | sha256sum -c -
+          tar xzf trivy.tar.gz -C /usr/local/bin trivy
+          rm trivy.tar.gz
+
+      - name: Run Trivy vulnerability scan
+        run: |
+          trivy image \
+            --format json \
+            --output trivy-results.json \
+            --severity "${{ inputs.severity-threshold }}" \
+            "${{ inputs.image-ref }}"
+
+      - name: Check for critical findings
+        run: |
+          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' trivy-results.json)
+          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' trivy-results.json)
+          MEDIUM=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "MEDIUM")] | length' trivy-results.json)
+          TOTAL=$((CRITICAL + HIGH + MEDIUM))
+
+          echo "### Trivy Vulnerability Scan" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity | Count |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|----------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Critical | $CRITICAL |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| High | $HIGH |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Medium | $MEDIUM |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Total** | **$TOTAL** |" >> "$GITHUB_STEP_SUMMARY"
+
+          # List individual CVEs
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "<details><summary>Vulnerability details ($TOTAL)</summary>" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Severity | CVE | Package | Installed | Fixed | Title |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|----------|-----|---------|-----------|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH" or .Severity == "MEDIUM") | "| \(.Severity) | [\(.VulnerabilityID)](https://nvd.nist.gov/vuln/detail/\(.VulnerabilityID)) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "n/a") | \(.Title // "-" | .[0:60]) |"' \
+              trivy-results.json >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "</details>" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Annotations for critical findings
+          jq -r '.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL") | "::error::\(.VulnerabilityID) in \(.PkgName)@\(.InstalledVersion) - \(.Title // "no description")"' \
+            trivy-results.json 2>/dev/null || true
+
+          if [ "$CRITICAL" -gt 0 ]; then
+            echo "::error::Found $CRITICAL critical vulnerabilities"
+            exit 1
+          fi
+
+      - name: Post results to scan-dashboard
+        if: inputs.webhook-url != '' && always()
+        run: |
+          for severity in critical high medium low; do
+            UPPER=$(echo "$severity" | tr '[:lower:]' '[:upper:]')
+            COUNT=$(jq --arg sev "$UPPER" \
+              '[.Results[]?.Vulnerabilities[]? | select(.Severity == $sev)] | length' \
+              trivy-results.json 2>/dev/null || echo "0")
+            if [ "$COUNT" -gt 0 ]; then
+              jq -n \
+                --arg id "${{ github.run_id }}-trivy-${severity}" \
+                --arg tool "trivy" \
+                --arg repo "${{ github.repository }}" \
+                --arg severity "$severity" \
+                --argjson findings "$COUNT" \
+                '{id: $id, tool: $tool, repo: $repo, severity: $severity, findings: $findings}' \
+              | curl -s --fail-with-body -X POST "${{ inputs.webhook-url }}" \
+                  -H "Content-Type: application/json" \
+                  -H "X-API-Key: ${{ secrets.webhook-api-key }}" \
+                  -d @-
+            fi
+          done
+
+      # NOTE: Requires GitHub Advanced Security (GHAS) - free for public repos only.
+      # Uncomment when GHAS is enabled or repo is made public.
+      # - name: Generate Trivy SARIF for GitHub Security tab
+      #   if: always()
+      #   run: |
+      #     trivy image \
+      #       --format sarif \
+      #       --output trivy-results.sarif \
+      #       --severity "${{ inputs.severity-threshold }}" \
+      #       "${{ inputs.image-ref }}" || true
+      #
+      # - name: Upload SARIF to GitHub Security tab
+      #   if: always() && hashFiles('trivy-results.sarif') != ''
+      #   uses: github/codeql-action/upload-sarif@ff0a06e83cb2de871e5a09832bc6a81e7276941f # v3.28.18
+      #   with:
+      #     sarif_file: trivy-results.sarif
+      #     category: trivy
+
+  sbom:
+    name: "SBOM (CycloneDX)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login to ACR
+        run: az acr login --name "${IMAGE_REF%%/*}"
+        env:
+          IMAGE_REF: ${{ inputs.image-ref }}
+
+      - name: Install Trivy
+        run: |
+          TRIVY_VERSION="0.70.0"
+          TRIVY_CHECKSUM="8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9"
+          curl -sfL -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_CHECKSUM}  trivy.tar.gz" | sha256sum -c -
+          tar xzf trivy.tar.gz -C /usr/local/bin trivy
+          rm trivy.tar.gz
+
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          trivy image \
+            --format cyclonedx \
+            --output sbom.cdx.json \
+            "${{ inputs.image-ref }}"
+
+      - name: Upload SBOM artifact
+        if: inputs.upload-sbom
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          retention-days: 90
+
+      - name: Post SBOM to scan-dashboard
+        if: inputs.webhook-url != '' && always()
+        run: |
+          if [ -f "sbom.cdx.json" ]; then
+            COMPONENT_COUNT=$(jq '.components | length' sbom.cdx.json)
+            jq -n \
+              --arg id "${{ github.run_id }}-sbom-info" \
+              --arg tool "trivy-sbom" \
+              --arg repo "${{ github.repository }}" \
+              --arg severity "info" \
+              --argjson findings "$COMPONENT_COUNT" \
+              '{id: $id, tool: $tool, repo: $repo, severity: $severity, findings: $findings}' \
+            | curl -s --fail-with-body -X POST "${{ inputs.webhook-url }}" \
+                -H "Content-Type: application/json" \
+                -H "X-API-Key: ${{ secrets.webhook-api-key }}" \
+                -d @-
+          fi

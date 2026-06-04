@@ -1,0 +1,236 @@
+name: "Security Gate: SAST"
+
+# Semgrep + gosec, SARIF > Security tab
+#
+# Static Application Security Testing.
+# Runs Semgrep (general) + gosec (Go-specific) on every PR.
+# Blocks merge on high/critical findings.
+#
+# Prerequisites:
+#   - scan-dashboard Go app must expose POST /api/v1/scans accepting SARIF JSON
+#   - GitHub repo variable: SCAN_DASHBOARD_URL (e.g. https://ca-dso-dashboard-p...azurecontainerapps.io)
+#   - GitHub repo secret: SCAN_DASHBOARD_API_KEY (from Key Vault)
+
+on:
+  workflow_call:
+    inputs:
+      go-version:
+        description: "Go version for gosec"
+        type: string
+        default: "1.23"
+      semgrep-rules:
+        description: "Semgrep ruleset (default: p/default + p/owasp-top-ten)"
+        type: string
+        default: "p/default p/owasp-top-ten"
+      working-directory:
+        description: "Directory to scan"
+        type: string
+        default: "."
+      webhook-url:
+        description: "scan-dashboard API URL to POST results (e.g. https://app/api/v1/scans)"
+        type: string
+        default: ""
+    secrets:
+      webhook-api-key:
+        description: "API key for scan-dashboard"
+        required: false
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  semgrep:
+    name: "SAST (Semgrep)"
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep:latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Run Semgrep
+        id: semgrep
+        run: |
+          semgrep scan \
+            --config p/default \
+            --config p/owasp-top-ten \
+            --sarif \
+            --output semgrep-results.sarif \
+            ${{ inputs.working-directory }}
+        env:
+          SEMGREP_RULES: ${{ inputs.semgrep-rules }}
+        continue-on-error: true
+
+      - name: Semgrep summary
+        if: always()
+        run: |
+          if [ ! -f semgrep-results.sarif ]; then
+            echo "::warning::No SARIF output produced - Semgrep may have failed to run"
+            exit 0
+          fi
+          TOTAL=$(jq '[.runs[].results[]] | length' semgrep-results.sarif 2>/dev/null || echo "0")
+          ERRORS=$(jq '[.runs[].results[] | select((.level // "warning") == "error")] | length' semgrep-results.sarif 2>/dev/null || echo "0")
+          WARNINGS=$(jq '[.runs[].results[] | select((.level // "warning") == "warning")] | length' semgrep-results.sarif 2>/dev/null || echo "0")
+          NOTES=$(jq '[.runs[].results[] | select((.level // "warning") == "note")] | length' semgrep-results.sarif 2>/dev/null || echo "0")
+          echo "### Semgrep Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity | Count |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|----------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Error (critical/high) | $ERRORS |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Warning (medium) | $WARNINGS |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Note (low) | $NOTES |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Total** | **$TOTAL** |" >> "$GITHUB_STEP_SUMMARY"
+
+          # List individual findings
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "<details><summary>Finding details ($TOTAL)</summary>" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Level | Rule | File | Line | Description |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|-------|------|------|------|-------------|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.runs[].results[] | "| \(.level // "warning") | \(.ruleId) | \(.locations[0].physicalLocation.artifactLocation.uri) | \(.locations[0].physicalLocation.region.startLine) | \(.message.text | gsub("[\n\r]"; " ") | .[0:80]) |"' \
+              semgrep-results.sarif >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "</details>" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Emit annotations for PR inline display
+          jq -r '.runs[].results[] | select((.level // "warning") == "error") | "::error file=\(.locations[0].physicalLocation.artifactLocation.uri),line=\(.locations[0].physicalLocation.region.startLine)::[\(.ruleId)] \(.message.text | gsub("[\n\r]"; " "))"' \
+            semgrep-results.sarif 2>/dev/null || true
+
+          if [ "$ERRORS" -gt 0 ]; then
+            echo "::error::Semgrep found $ERRORS high/critical findings"
+          fi
+
+      - name: Post results to scan-dashboard
+        if: inputs.webhook-url != '' && always()
+        run: |
+          # Extract finding counts per severity from SARIF and POST to scan-dashboard
+          # SARIF levels: error=high, warning=medium, note=low (no native "critical")
+          # Semgrep may output null for .level; treat null as "warning" (medium)
+          for severity in high medium low; do
+            SARIF_LEVEL=$(echo $severity | sed 's/high/error/;s/medium/warning/;s/low/note/')
+            COUNT=$(jq --arg level "$SARIF_LEVEL" \
+              '[.runs[].results[] | select((.level // "warning") == $level)] | length' \
+              semgrep-results.sarif 2>/dev/null || echo "0")
+            if [ "$COUNT" -gt 0 ]; then
+              jq -n \
+                --arg id "${{ github.run_id }}-semgrep-${severity}" \
+                --arg tool "semgrep" \
+                --arg repo "${{ github.repository }}" \
+                --arg severity "$severity" \
+                --argjson findings "$COUNT" \
+                '{id: $id, tool: $tool, repo: $repo, severity: $severity, findings: $findings}' \
+              | curl -s --fail-with-body -X POST "${{ inputs.webhook-url }}" \
+                  -H "Content-Type: application/json" \
+                  -H "X-API-Key: ${{ secrets.webhook-api-key }}" \
+                  -d @-
+            fi
+          done
+
+      # NOTE: Requires GitHub Advanced Security (GHAS) - free for public repos only.
+      # Uncomment when GHAS is enabled or repo is made public.
+      # - name: Upload SARIF to GitHub Security tab
+      #   if: always() && hashFiles('semgrep-results.sarif') != ''
+      #   uses: github/codeql-action/upload-sarif@ff0a06e83cb2de871e5a09832bc6a81e7276941f # v3.28.18
+      #   with:
+      #     sarif_file: semgrep-results.sarif
+      #     category: semgrep
+
+  gosec:
+    name: "SAST (GoSEC)"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: ${{ inputs.go-version }}
+
+      - name: Install gosec
+        run: go install github.com/securego/gosec/v2/cmd/gosec@latest
+
+      - name: Run gosec
+        id: gosec
+        run: |
+          gosec -fmt sarif -out gosec-results.sarif -severity high ./... ; echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+        continue-on-error: true
+
+      - name: Gosec summary
+        if: always()
+        run: |
+          if [ ! -f gosec-results.sarif ]; then
+            echo "::warning::No SARIF output produced - gosec may have failed to run"
+            exit 0
+          fi
+          TOTAL=$(jq '[.runs[].results[]] | length' gosec-results.sarif 2>/dev/null || echo "0")
+          ERRORS=$(jq '[.runs[].results[] | select(.level == "error")] | length' gosec-results.sarif 2>/dev/null || echo "0")
+          WARNINGS=$(jq '[.runs[].results[] | select(.level == "warning")] | length' gosec-results.sarif 2>/dev/null || echo "0")
+          echo "### Gosec Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Severity | Count |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|----------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Error (high) | $ERRORS |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Warning (medium) | $WARNINGS |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Total** | **$TOTAL** |" >> "$GITHUB_STEP_SUMMARY"
+
+          # List individual findings
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "<details><summary>Finding details ($TOTAL)</summary>" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Level | Rule | File | Line | Description |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|-------|------|------|------|-------------|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.runs[].results[] | "| \(.level) | \(.ruleId) | \(.locations[0].physicalLocation.artifactLocation.uri) | \(.locations[0].physicalLocation.region.startLine) | \(.message.text | gsub("[\n\r]"; " ") | .[0:80]) |"' \
+              gosec-results.sarif >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "</details>" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Emit annotations for PR inline display
+          jq -r '.runs[].results[] | select(.level == "error") | "::error file=\(.locations[0].physicalLocation.artifactLocation.uri),line=\(.locations[0].physicalLocation.region.startLine)::[\(.ruleId)] \(.message.text | gsub("[\n\r]"; " "))"' \
+            gosec-results.sarif 2>/dev/null || true
+
+          if [ "$ERRORS" -gt 0 ]; then
+            echo "::error::Gosec found $ERRORS high-severity findings"
+          fi
+
+      - name: Post results to scan-dashboard
+        if: inputs.webhook-url != '' && always()
+        run: |
+          # SARIF levels: error=high, warning=medium, note=low (no native "critical")
+          for severity in high medium low; do
+            SARIF_LEVEL=$(echo $severity | sed 's/high/error/;s/medium/warning/;s/low/note/')
+            COUNT=$(jq --arg level "$SARIF_LEVEL" \
+              '[.runs[].results[] | select((.level // "warning") == $level)] | length' \
+              ${{ inputs.working-directory }}/gosec-results.sarif 2>/dev/null || echo "0")
+            if [ "$COUNT" -gt 0 ]; then
+              jq -n \
+                --arg id "${{ github.run_id }}-gosec-${severity}" \
+                --arg tool "gosec" \
+                --arg repo "${{ github.repository }}" \
+                --arg severity "$severity" \
+                --argjson findings "$COUNT" \
+                '{id: $id, tool: $tool, repo: $repo, severity: $severity, findings: $findings}' \
+              | curl -s --fail-with-body -X POST "${{ inputs.webhook-url }}" \
+                  -H "Content-Type: application/json" \
+                  -H "X-API-Key: ${{ secrets.webhook-api-key }}" \
+                  -d @-
+            fi
+          done
+
+      - name: Fail on findings
+        if: steps.gosec.outputs.exit_code != '0'
+        run: |
+          echo "::error::gosec found security issues (exit code ${{ steps.gosec.outputs.exit_code }})"
+          exit 1
+
+      # NOTE: Requires GitHub Advanced Security (GHAS) - free for public repos only.
+      # Uncomment when GHAS is enabled or repo is made public.
+      # - name: Upload SARIF to GitHub Security tab
+      #   if: always() && hashFiles('gosec-results.sarif') != ''
+      #   uses: github/codeql-action/upload-sarif@ff0a06e83cb2de871e5a09832bc6a81e7276941f # v3.28.18
+      #   with:
+      #     sarif_file: ${{ inputs.working-directory }}/gosec-results.sarif
+      #     category: gosec

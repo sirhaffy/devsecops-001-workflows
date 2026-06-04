@@ -1,0 +1,165 @@
+name: "Deploy: Verified Release"
+
+# Cosign verify + deploy Container App + health check
+#
+# Deploys a container image to Azure Container Apps.
+# Verifies Cosign signature before deploy.
+# Runs post-deploy health check.
+#
+# Prerequisites:
+#   - Container App must exist (created by workloads Terraform module)
+#   - OIDC identity must have Contributor on workloads RG
+#   - Image must be signed with Cosign (done in build-sign-push workflow)
+#   - App must expose a health endpoint (default: /health)
+#   - GitHub repo variables: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+
+on:
+  workflow_call:
+    inputs:
+      image-ref:
+        description: "Full image reference with digest (registry/image@sha256:...)"
+        type: string
+        required: true
+      container-app-name:
+        description: "Azure Container App name"
+        type: string
+        required: true
+      resource-group:
+        description: "Resource group containing the Container App"
+        type: string
+        required: true
+      environment:
+        description: "Target environment (staging/prod)"
+        type: string
+        required: true
+      health-endpoint:
+        description: "Health check URL path"
+        type: string
+        default: "/health"
+      verify-signature:
+        description: "Verify Cosign signature before deploy"
+        type: boolean
+        default: true
+    secrets:
+      GRAFANA_ANNOTATION_TOKEN:
+        description: "Grafana API token for posting deploy/rollback annotations"
+        required: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: "Deploy (${{ inputs.environment }})"
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login to ACR
+        run: az acr login --name "${IMAGE_REF%%/*}"
+        env:
+          IMAGE_REF: ${{ inputs.image-ref }}
+
+      - name: Install Cosign
+        if: inputs.verify-signature
+        uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
+
+      - name: Verify image signature
+        if: inputs.verify-signature
+        run: |
+          cosign verify \
+            --certificate-identity-regexp "https://github.com/${{ github.repository }}/" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${{ inputs.image-ref }}"
+
+      - name: Deploy to Container App
+        id: deploy
+        run: |
+          PREVIOUS_IMAGE=$(az containerapp show \
+            --name "${{ inputs.container-app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --query "properties.template.containers[0].image" -o tsv)
+          echo "previous-image=$PREVIOUS_IMAGE" >> "$GITHUB_OUTPUT"
+
+          az containerapp update \
+            --name "${{ inputs.container-app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --image "${{ inputs.image-ref }}" \
+            --set-env-vars \
+              "AZURE_CLIENT_ID=${{ vars.APP_MANAGED_IDENTITY_CLIENT_ID }}" \
+              "AZURE_MONITOR_INGESTION_ENDPOINT=${{ vars.AZURE_MONITOR_INGESTION_ENDPOINT }}" \
+              "AZURE_MONITOR_DCR_IMMUTABLE_ID=${{ vars.AZURE_MONITOR_DCR_IMMUTABLE_ID }}"
+
+      - name: Wait for revision ready
+        run: |
+          for i in $(seq 1 30); do
+            STATUS=$(az containerapp revision list \
+              --name "${{ inputs.container-app-name }}" \
+              --resource-group "${{ inputs.resource-group }}" \
+              --query "[0].properties.runningState" -o tsv)
+            if [ "$STATUS" = "Running" ] || [ "$STATUS" = "RunningAtMaxScale" ] || [ "$STATUS" = "ScaledToZero" ]; then
+              echo "Revision is ready (status: $STATUS)"
+              exit 0
+            fi
+            echo "Waiting for revision... ($STATUS)"
+            sleep 5
+          done
+          echo "::error::Timeout waiting for revision to become ready"
+          exit 1
+
+      - name: Health check
+        id: healthcheck
+        run: |
+          FQDN=$(az containerapp show \
+            --name "${{ inputs.container-app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+
+          for i in $(seq 1 5); do
+            STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "https://${FQDN}${{ inputs.health-endpoint }}" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Health check passed"
+              exit 0
+            fi
+            echo "Health check attempt $i: status $STATUS"
+            sleep 5
+          done
+          echo "::error::Health check failed after 5 attempts (last status: $STATUS)"
+          exit 1
+
+      - name: Rollback on failure
+        if: failure() && steps.deploy.outputs.previous-image != ''
+        run: |
+          echo "::warning::Rolling back to previous image: ${{ steps.deploy.outputs.previous-image }}"
+          az containerapp update \
+            --name "${{ inputs.container-app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --image "${{ steps.deploy.outputs.previous-image }}"
+
+          echo "Health check passed (HTTP $STATUS)"
+
+      - name: Annotate Grafana (deploy)
+        if: success() && vars.GRAFANA_URL != ''
+        run: |
+          SHORT_SHA="${{ github.sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          curl -sf -X POST "${{ vars.GRAFANA_URL }}/api/annotations" \
+            -H "Authorization: Bearer ${{ secrets.GRAFANA_ANNOTATION_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"text\":\"Deploy ${SHORT_SHA} to ${{ inputs.environment }}\",\"tags\":[\"deploy\",\"${{ inputs.environment }}\"]}"
+
+      - name: Annotate Grafana (rollback)
+        if: failure() && steps.deploy.outputs.previous-image != '' && vars.GRAFANA_URL != ''
+        run: |
+          curl -sf -X POST "${{ vars.GRAFANA_URL }}/api/annotations" \
+            -H "Authorization: Bearer ${{ secrets.GRAFANA_ANNOTATION_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"text\":\"Rollback ${{ inputs.environment }} to previous image\",\"tags\":[\"rollback\",\"${{ inputs.environment }}\"]}"
