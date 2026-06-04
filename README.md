@@ -51,9 +51,11 @@ uses: <org>/devsecops-workflows/.github/workflows/xxx.yml@v1
 
 ## Documentation
 
-For detailed information see the [docs/](https://github.com/sirhaffy/devsecops-001/tree/main/docs) in the main project:
-
-- [Workflows Delivery Model](https://github.com/sirhaffy/devsecops-001/blob/main/docs/workflows-delivery.md)
-- [CI/CD Pipeline](https://github.com/sirhaffy/devsecops-001/blob/main/docs/ci-cd.md)
-- [Configuration Reference](https://github.com/sirhaffy/devsecops-001/blob/main/docs/configuration.md)
-- [Onboarding](https://github.com/sirhaffy/devsecops-001/blob/main/docs/onboarding.md)
+| Document | Content |
+|----------|---------|
+| [Architecture](https://github.com/sirhaffy/devsecops-001/wiki/architecture) | System design, data flow, subscription model |
+| [Deployment](https://github.com/sirhaffy/devsecops-001/wiki/deployment) | Step-by-step deployment for both sides |
+| [CI/CD](https://github.com/sirhaffy/devsecops-001/wiki/ci-cd) | Pipeline stages, scan matrix, workflow reference |
+| [Configuration](https://github.com/sirhaffy/devsecops-001/wiki/configuration) | Variables, secrets, RBAC, API reference |
+| [Onboarding](https://github.com/sirhaffy/devsecops-001/wiki/onboarding) | How to connect a new customer repo |
+| [Workflows Delivery](https://github.com/sirhaffy/devsecops-001/wiki/workflows-delivery) | How workflows are delivered to customers |
