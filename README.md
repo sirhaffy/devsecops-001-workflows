@@ -6,7 +6,48 @@
 
 # Security Pipeline - Reusable Workflows
 
-Centralized, reusable GitHub Actions workflows for the Security Pipeline Platform. Consumed by all application repositories via `workflow_call`.
+Centralized, reusable GitHub Actions workflows for the Security Pipeline Platform. This repository is the **single source of truth** for all CI/CD security gates and deployment workflows.
+
+## Delivery Model
+
+This repository is developed and maintained by Atea. At customer onboarding, the workflows repo is delivered as a copy into the customer's GitHub organization.
+
+```
+Atea GitHub (development)               Customer GitHub
+─────────────────────────               ───────────────
+devsecops-001-workflows                 <org>/devsecops-workflows (internal)
+  - develop + test                         - copy delivered at onboarding
+  - tag releases (v1, v2...)               - pinned to release tag
+                                           - all customer app repos reference it:
+                                             uses: <org>/devsecops-workflows/...@v1
+```
+
+### Why this model?
+
+GitHub Actions only allows `uses:` references to reusable workflows in:
+1. The same repository (local path)
+2. A **public** repository (any GitHub account)
+3. An **internal** repository within the **same organization**
+
+Since the customer's app repos and the workflows repo must be in the same org for private/internal access, the workflows repo lives in the customer's org. Updates are delivered as new tagged releases.
+
+### Customer setup
+
+1. Receive the workflows repo into your GitHub Organization
+2. Set repository visibility to **Internal**
+3. Navigate to Settings > Actions > General > Access
+4. Select "Accessible from repositories in the organization"
+5. All repos in the org can now reference workflows with:
+   ```yaml
+   uses: <your-org>/devsecops-workflows/.github/workflows/security-gate-sast.yml@v1
+   ```
+
+### Updating workflows
+
+When Atea delivers a new version:
+1. Atea provides a new release (tag) of this repository
+2. Customer merges the update into their copy
+3. Customer updates the tag reference in their app repos (e.g. `@v1` to `@v2`)
 
 ## Available Workflows
 
@@ -21,12 +62,12 @@ Centralized, reusable GitHub Actions workflows for the Security Pipeline Platfor
 
 ## Usage
 
-Reference workflows from any application repo:
+Reference workflows from your organization's copy:
 
 ```yaml
 jobs:
   sast:
-    uses: sirhaffy/devsecops-001-workflows/.github/workflows/security-gate-sast.yml@main
+    uses: <your-org>/devsecops-workflows/.github/workflows/security-gate-sast.yml@v1
     with:
       go-version: "1.26"
       webhook-url: ${{ vars.SCAN_DASHBOARD_URL }}/api/v1/scans
@@ -34,20 +75,20 @@ jobs:
       webhook-api-key: ${{ secrets.SCAN_DASHBOARD_API_KEY }}
 
   secrets:
-    uses: sirhaffy/devsecops-001-workflows/.github/workflows/security-gate-secrets.yml@main
+    uses: <your-org>/devsecops-workflows/.github/workflows/security-gate-secrets.yml@v1
     with:
       webhook-url: ${{ vars.SCAN_DASHBOARD_URL }}/api/v1/scans
     secrets:
       webhook-api-key: ${{ secrets.SCAN_DASHBOARD_API_KEY }}
 
   build:
-    uses: sirhaffy/devsecops-001-workflows/.github/workflows/supply-chain-build.yml@main
+    uses: <your-org>/devsecops-workflows/.github/workflows/supply-chain-build.yml@v1
     with:
       registry: ${{ needs.prepare.outputs.registry }}
       image-name: my-app
 
   deploy:
-    uses: sirhaffy/devsecops-001-workflows/.github/workflows/deploy-verified-release.yml@main
+    uses: <your-org>/devsecops-workflows/.github/workflows/deploy-verified-release.yml@v1
     with:
       image-ref: ${{ needs.build.outputs.image-ref }}
       container-app-name: ca-my-app-s
@@ -83,23 +124,25 @@ Consuming repositories need these GitHub configurations:
 
 ### Repository Access
 
-This repository must be accessible to consuming repos. For private repos within the same organization, configure:
+This repository must be accessible to all application repos in the customer's organization.
 
+**Customer org (recommended):** Set visibility to Internal and enable Actions access:
 Settings > Actions > General > Access > "Accessible from repositories in the organization"
 
-Or for cross-org/user repos, the workflows repo must be public.
+**Development (Atea):** This repo is public on sirhaffy/ for development and demo purposes.
+The customer receives a copy in their own org at onboarding.
 
 ## Versioning
 
-Pin to a specific commit SHA or tag for stability:
+Pin to a release tag for stability:
 
 ```yaml
-uses: sirhaffy/devsecops-001-workflows/.github/workflows/security-gate-sast.yml@v1
+uses: <your-org>/devsecops-workflows/.github/workflows/security-gate-sast.yml@v1
 ```
 
 Tags:
-- `@main` - latest (development)
-- `@v1` - stable release (recommended)
+- `@main` - latest (development, used by Atea internally)
+- `@v1` - stable release (recommended for customers)
 
 ## Security Model
 
