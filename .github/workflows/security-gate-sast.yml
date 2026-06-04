@@ -30,9 +30,16 @@ on:
         description: "scan-dashboard API URL to POST results (e.g. https://app/api/v1/scans)"
         type: string
         default: ""
+      triage-url:
+        description: "Triage agent URL (e.g. https://app/triage). Empty = skip triage."
+        type: string
+        default: ""
     secrets:
       webhook-api-key:
         description: "API key for scan-dashboard"
+        required: false
+      triage-api-key:
+        description: "API key for triage agent"
         required: false
 
 permissions:
@@ -127,6 +134,14 @@ jobs:
             fi
           done
 
+      - name: Upload SARIF for triage
+        if: always() && hashFiles('semgrep-results.sarif') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: semgrep-sarif
+          path: semgrep-results.sarif
+          retention-days: 1
+
       # NOTE: Requires GitHub Advanced Security (GHAS) - free for public repos only.
       # Uncomment when GHAS is enabled or repo is made public.
       # - name: Upload SARIF to GitHub Security tab
@@ -220,6 +235,14 @@ jobs:
             fi
           done
 
+      - name: Upload SARIF for triage
+        if: always() && hashFiles('gosec-results.sarif') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gosec-sarif
+          path: ${{ inputs.working-directory }}/gosec-results.sarif
+          retention-days: 1
+
       - name: Fail on findings
         if: steps.gosec.outputs.exit_code != '0'
         run: |
@@ -234,3 +257,144 @@ jobs:
       #   with:
       #     sarif_file: ${{ inputs.working-directory }}/gosec-results.sarif
       #     category: gosec
+
+  # ===========================================================================
+  # Optional: AI Triage - enrich findings with severity assessment and fix suggestions
+  # Only runs when triage-url is provided. Skipped silently otherwise.
+  # ===========================================================================
+  triage:
+    name: "AI Triage (optional)"
+    if: inputs.triage-url != ''
+    needs: [semgrep, gosec]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Download SARIF artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: "*-sarif"
+          merge-multiple: true
+          path: sarif-results
+
+      - name: Merge SARIF files
+        run: |
+          # Combine all SARIF runs into a single file for triage
+          jq -s '{
+            "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+            version: "2.1.0",
+            runs: [.[].runs[]]
+          }' sarif-results/*.sarif > merged-sarif.json
+
+          TOTAL=$(jq '[.runs[].results[]] | length' merged-sarif.json)
+          echo "Total findings to triage: $TOTAL"
+
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "skip=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Send to triage agent
+        if: env.skip != 'true'
+        id: triage
+        run: |
+          # POST merged SARIF to triage agent and capture enriched response
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${{ inputs.triage-url }}" \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ${{ secrets.triage-api-key }}" \
+            -d @merged-sarif.json)
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+
+          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+            echo "$BODY" > triage-response.json
+            echo "### AI Triage Results" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+
+            # Extract summary from triage response
+            TRIAGED=$(jq '.findings | length' triage-response.json 2>/dev/null || echo "0")
+            CRITICAL=$(jq '[.findings[] | select(.priority == "critical")] | length' triage-response.json 2>/dev/null || echo "0")
+            HIGH=$(jq '[.findings[] | select(.priority == "high")] | length' triage-response.json 2>/dev/null || echo "0")
+            SUPPRESSED=$(jq '[.findings[] | select(.priority == "false_positive" or .priority == "informational")] | length' triage-response.json 2>/dev/null || echo "0")
+
+            echo "| Category | Count |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|----------|-------|" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Triaged | $TRIAGED |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Critical | $CRITICAL |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| High | $HIGH |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Suppressed (FP/info) | $SUPPRESSED |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Triage agent returned HTTP $HTTP_CODE - continuing without enrichment"
+            echo "Response: $BODY"
+          fi
+
+      - name: Post enriched results to scan-dashboard
+        if: env.skip != 'true' && inputs.webhook-url != '' && hashFiles('triage-response.json') != ''
+        run: |
+          # Forward enriched triage results to scan-dashboard for Grafana visualization
+          TRIAGED=$(jq '.findings | length' triage-response.json 2>/dev/null || echo "0")
+          if [ "$TRIAGED" -gt 0 ]; then
+            jq -n \
+              --arg id "${{ github.run_id }}-triage" \
+              --arg tool "triage-agent" \
+              --arg repo "${{ github.repository }}" \
+              --arg severity "info" \
+              --argjson findings "$TRIAGED" \
+              --argjson metadata "$(jq '{critical: [.findings[] | select(.priority == \"critical\")] | length, high: [.findings[] | select(.priority == \"high\")] | length, false_positives: [.findings[] | select(.priority == \"false_positive\")] | length}' triage-response.json)" \
+              '{id: $id, tool: $tool, repo: $repo, severity: $severity, findings: $findings, metadata: $metadata}' \
+            | curl -s --fail-with-body -X POST "${{ inputs.webhook-url }}" \
+                -H "Content-Type: application/json" \
+                -H "X-API-Key: ${{ secrets.webhook-api-key }}" \
+                -d @-
+          fi
+
+      - name: Post PR comment with triage summary
+        if: env.skip != 'true' && github.event_name == 'pull_request' && hashFiles('triage-response.json') != ''
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+            const response = JSON.parse(fs.readFileSync('triage-response.json', 'utf8'));
+            const findings = response.findings || [];
+
+            if (findings.length === 0) return;
+
+            let body = '## Security Triage Summary\n\n';
+            body += `AI-assisted triage of ${findings.length} SAST findings.\n\n`;
+
+            const critical = findings.filter(f => f.priority === 'critical');
+            const high = findings.filter(f => f.priority === 'high');
+            const fps = findings.filter(f => f.priority === 'false_positive');
+
+            if (critical.length > 0) {
+              body += `### Critical (${critical.length})\n`;
+              for (const f of critical) {
+                body += `- **${f.rule_id}** in \`${f.location || 'unknown'}\`: ${f.summary || ''}\n`;
+                if (f.fix_suggestion) body += `  > Fix: ${f.fix_suggestion}\n`;
+              }
+              body += '\n';
+            }
+
+            if (high.length > 0) {
+              body += `### High (${high.length})\n`;
+              for (const f of high) {
+                body += `- **${f.rule_id}** in \`${f.location || 'unknown'}\`: ${f.summary || ''}\n`;
+              }
+              body += '\n';
+            }
+
+            if (fps.length > 0) {
+              body += `<details><summary>Likely false positives (${fps.length})</summary>\n\n`;
+              for (const f of fps) {
+                body += `- ${f.rule_id} in \`${f.location || 'unknown'}\`: ${f.reason || ''}\n`;
+              }
+              body += '\n</details>\n';
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: body
+            });
+
